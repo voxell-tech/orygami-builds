@@ -1,0 +1,164 @@
+# Builds Orygami's release binaries for Linux, Windows and macOS.
+# Started by hand or by the private repo's tag workflow; never by a
+# pull request, so nothing a fork sends can reach the source token.
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of voxell-tech/orygami to build
+        required: false
+        default: main
+  repository_dispatch:
+    types: [build]
+
+permissions: {}
+
+concurrency:
+  group: build-${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # What the private repo's own CI installs on Linux.
+  LINUX_LIBS: >-
+    pkg-config cmake clang libclang-dev
+    libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+    libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - id: plan
+        env:
+          INPUT_REF: ${{ inputs.ref || github.event.client_payload.ref }}
+        run: |
+          ref="${INPUT_REF:-main}"
+          # Strip a full ref such as refs/tags/v1.2.3 to its name.
+          ref="${ref#refs/tags/}"
+          ref="${ref#refs/heads/}"
+          # Only a plain ref name is accepted.
+          if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "ref has characters that are not allowed" >&2
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          if [[ "$ref" =~ ^v[0-9] ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # An uncached Windows build runs past 90 minutes.
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
+
+      - uses: actions/checkout@v4
+        with:
+          repository: voxell-tech/orygami
+          ref: ${{ needs.plan.outputs.ref }}
+          token: ${{ secrets.ORYGAMI_READ_TOKEN }}
+          path: orygami
+          submodules: true
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The cache holds dependencies only: the action drops the
+      # workspace crates' own build output before it saves.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: orygami
+          shared-key: release
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $LINUX_LIBS
+
+      # Short one-line messages and no lint output keep source lines
+      # out of this public log.
+      - name: Build
+        working-directory: orygami
+        env:
+          RUSTFLAGS: --cap-lints allow
+          PLAN_REF: ${{ needs.plan.outputs.ref }}
+          PLAN_RELEASE: ${{ needs.plan.outputs.release }}
+        run: |
+          if [[ "$PLAN_RELEASE" == "true" ]]; then
+            export ORYGAMI_VERSION="${PLAN_REF#v}"
+          fi
+          cargo build --release --locked --quiet --message-format short -p orygami
+
+      - name: Collect
+        env:
+          PLAN_REF: ${{ needs.plan.outputs.ref }}
+        run: |
+          name="orygami-${PLAN_REF//\//-}-${RUNNER_OS}"
+          mkdir -p "stage/$name"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp orygami/target/release/orygami.exe "stage/$name/"
+          else
+            cp orygami/target/release/orygami "stage/$name/"
+          fi
+          cp -R orygami/assets orygami/kit "stage/$name/"
+          cp orygami/LICENSE-APACHE orygami/LICENSE-MIT "stage/$name/"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            (cd stage && 7z a -tzip -bso0 -bsp0 "../$name.zip" "$name")
+            echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+          else
+            tar -C stage -czf "$name.tar.gz" "$name"
+            echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orygami-${{ runner.os }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.ref }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* --title "Orygami $TAG" --notes "Orygami $TAG, built for Linux, Windows and macOS."
+          fi
