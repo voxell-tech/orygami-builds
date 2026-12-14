@@ -1,27 +1,65 @@
-# Builds Orygami's release binaries for Linux, Windows and macOS.
-# Started by hand or by the private repo's tag workflow; never by a
-# pull request, so nothing a fork sends can reach the source token.
+# Builds Orygami for macOS, Windows and Linux from the private source,
+# voxell-tech/orygami, and publishes it to one of three update
+# channels. Never started by a pull request, so nothing a fork sends
+# can reach the source token.
+#
+# - A version tag, sent by the source's tag workflow as the dispatch
+#   `build` or named by hand as `ref`, publishes a release:
+#   - v0.2.0 is stable, GitHub's latest release unless a newer stable
+#     release exists.
+#   - v0.2.0-beta.1 is a beta: a pre-release whose manifest is also
+#     uploaded to the rolling release `beta`.
+#   - Any other suffix, as v0.2.0-dev.1, is a pre-release no channel
+#     offers.
+# - The daily run, and a run by hand with `nightly`, publish main's
+#   newest commit as a nightly to the rolling release `nightly`,
+#   replacing the last nightly's files.
+# - A run by hand with any other ref is a test build, whose files are
+#   kept only as the run's artifacts.
+#
+# Secrets: ORYGAMI_READ_TOKEN reads the source. ORYGAMI_UPDATE_SIGNING_KEY,
+# an Ed25519 private key in PEM, signs each channel's latest.json.
+# Variable: ORYGAMI_UPDATE_KEY, the public half in base64, is built into
+# a published build. Without the key pair a release offers no update.
+#
+# Every step that compiles or packages the source writes short
+# messages without lints or source lines, as this log is public.
 name: Build
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag or commit of voxell-tech/orygami to build
+        description: Branch, tag or commit of voxell-tech/orygami; a v* tag publishes a release
         required: false
         default: main
+      nightly:
+        description: Publish main's newest commit as a nightly, ignoring ref
+        type: boolean
+        default: false
   repository_dispatch:
     types: [build]
+  schedule:
+    # Daily, away from minute zero, when GitHub's scheduled runs are
+    # busiest.
+    - cron: "17 3 * * *"
 
 permissions: {}
 
+# Nightlies run one at a time, and so does each ref. A running run is
+# never cancelled, since one stopped halfway leaves its release with
+# some of its files; a waiting run gives way to a newer one of its
+# group.
 concurrency:
-  group: build-${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+  group: >-
+    build-${{ (github.event_name == 'schedule' || inputs.nightly) && 'nightly' ||
+    inputs.ref || github.event.client_payload.ref || 'main' }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: never
-  # What the private repo's own CI installs on Linux.
+  SOURCE: voxell-tech/orygami
+  # What the source's own CI installs on Linux.
   LINUX_LIBS: >-
     pkg-config cmake clang libclang-dev
     libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
@@ -29,35 +67,35 @@ env:
 
 jobs:
   plan:
+    name: Plan
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
+      build: ${{ steps.plan.outputs.build }}
       ref: ${{ steps.plan.outputs.ref }}
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
       release: ${{ steps.plan.outputs.release }}
+      notes: ${{ steps.plan.outputs.notes }}
     steps:
-      - id: plan
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
         env:
-          INPUT_REF: ${{ inputs.ref || github.event.client_payload.ref }}
-        run: |
-          ref="${INPUT_REF:-main}"
-          # Strip a full ref such as refs/tags/v1.2.3 to its name.
-          ref="${ref#refs/tags/}"
-          ref="${ref#refs/heads/}"
-          # Only a plain ref name is accepted.
-          if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "ref has characters that are not allowed" >&2
-            exit 1
-          fi
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-          if [[ "$ref" =~ ^v[0-9] ]]; then
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          fi
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.ORYGAMI_READ_TOKEN }}
+          NIGHTLY: ${{ github.event_name == 'schedule' || inputs.nightly }}
+          REF: ${{ inputs.ref || github.event.client_payload.ref }}
+        run: .github/scripts/plan.sh
 
   build:
+    name: ${{ matrix.name }}
     needs: plan
-    name: build (${{ matrix.os }})
+    if: needs.plan.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     # An uncached Windows build runs past 90 minutes.
     timeout-minutes: 180
@@ -66,10 +104,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - name: macOS (Apple silicon)
+            os: macos-latest
+          - name: Windows (x64)
+            os: windows-latest
+          - name: Linux (x64)
+            os: ubuntu-latest
     defaults:
       run:
         shell: bash
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - name: Allow long paths
         if: runner.os == 'Windows'
@@ -77,7 +123,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: voxell-tech/orygami
+          repository: ${{ env.SOURCE }}
           ref: ${{ needs.plan.outputs.ref }}
           token: ${{ secrets.ORYGAMI_READ_TOKEN }}
           path: orygami
@@ -97,68 +143,204 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $LINUX_LIBS
 
-      # Short one-line messages and no lint output keep source lines
-      # out of this public log.
+      # Inno Setup is on GitHub's Windows images; it is installed only
+      # if an image drops it.
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v iscc >/dev/null && [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            choco install innosetup --no-progress -y >/dev/null
+          fi
+
+      # The packaging scripts build with cargo's full output, so the
+      # binary is built here and they package it with --no-build and
+      # -SkipBuild. Only a published build carries its version, its
+      # channel and the update key; a test build never looks for
+      # updates.
       - name: Build
         working-directory: orygami
         env:
           RUSTFLAGS: --cap-lints allow
-          PLAN_REF: ${{ needs.plan.outputs.ref }}
-          PLAN_RELEASE: ${{ needs.plan.outputs.release }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          UPDATE_KEY: ${{ vars.ORYGAMI_UPDATE_KEY }}
         run: |
-          if [[ "$PLAN_RELEASE" == "true" ]]; then
-            export ORYGAMI_VERSION="${PLAN_REF#v}"
+          if [ -n "$RELEASE" ]; then
+            export ORYGAMI_VERSION=$VERSION
+            if [ -n "$CHANNEL" ]; then
+              export ORYGAMI_CHANNEL=$CHANNEL
+            fi
+            if [ -n "$UPDATE_KEY" ]; then
+              export ORYGAMI_UPDATE_KEY=$UPDATE_KEY
+            else
+              echo "::warning::No ORYGAMI_UPDATE_KEY: this build never looks for updates."
+            fi
           fi
           cargo build --release --locked --quiet --message-format short -p orygami
 
-      - name: Collect
+      # dist/Orygami-<version>-macos.zip, the zipped Orygami.app an
+      # update installs, and dist/Orygami-<version>-macos.dmg.
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        working-directory: orygami
         env:
-          PLAN_REF: ${{ needs.plan.outputs.ref }}
+          ORYGAMI_VERSION: ${{ needs.plan.outputs.version }}
+        run: scripts/package_mac.sh --no-build
+
+      # dist/Orygami-<version>-windows.zip and
+      # dist/Orygami-<version>-Setup.exe, the installer an update runs.
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        working-directory: orygami
+        shell: pwsh
+        run: ./scripts/package_windows.ps1 -Version $env:VERSION -SkipBuild
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        working-directory: orygami
         run: |
-          name="orygami-${PLAN_REF//\//-}-${RUNNER_OS}"
-          mkdir -p "stage/$name"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp orygami/target/release/orygami.exe "stage/$name/"
-          else
-            cp orygami/target/release/orygami "stage/$name/"
-          fi
-          cp -R orygami/assets orygami/kit "stage/$name/"
-          cp orygami/LICENSE-APACHE orygami/LICENSE-MIT "stage/$name/"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            (cd stage && 7z a -tzip -bso0 -bsp0 "../$name.zip" "$name")
-            echo "ASSET=$name.zip" >> "$GITHUB_ENV"
-          else
-            tar -C stage -czf "$name.tar.gz" "$name"
-            echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
-          fi
+          name=Orygami-$VERSION-linux-x64
+          mkdir -p "dist/$name"
+          cp target/release/orygami "dist/$name/"
+          cp -R assets kit LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
 
       - uses: actions/upload-artifact@v4
         with:
           name: orygami-${{ runner.os }}
-          path: ${{ env.ASSET }}
+          path: |
+            orygami/dist/Orygami-*.zip
+            orygami/dist/Orygami-*.dmg
+            orygami/dist/Orygami-*.exe
+            orygami/dist/Orygami-*.tar.gz
           if-no-files-found: error
           retention-days: 30
 
-  release:
+  publish:
+    name: Publish
     needs: [plan, build]
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release != ''
     runs-on: ubuntu-latest
+    # One run publishes at a time, whatever its release, so two cannot
+    # both read the same latest release and each make itself latest.
+    # Every waiting one is kept.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      RELEASE: ${{ needs.plan.outputs.release }}
+      NOTES: ${{ needs.plan.outputs.notes }}
+      # Every tag this run creates or moves names a commit of this
+      # repository: the source's commits are not in it.
+      TARGET: ${{ github.sha }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
-          path: assets
+          path: dist
           merge-multiple: true
 
+      # A release created by hand before its tag was built is added to,
+      # and a file it already holds is replaced. A tag with a suffix is
+      # a pre-release, which is never the latest release stable copies
+      # update to. A stable release is the latest unless a newer one
+      # is, as when an older release is published again.
       - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.plan.outputs.ref }}
+        if: needs.plan.outputs.channel != 'nightly'
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber
-          else
-            gh release create "$TAG" assets/* --title "Orygami $TAG" --notes "Orygami $TAG, built for Linux, Windows and macOS."
+          # No latest release yet is a 404; any other failure stops the
+          # run rather than take this release for the first.
+          if ! latest=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>latest.err); then
+            if ! grep -q 'HTTP 404' latest.err; then
+              cat latest.err >&2
+              exit 1
+            fi
+            latest=
           fi
+          if [[ $RELEASE == *-* ]]; then
+            kind=(--prerelease --latest=false)
+          elif [ -n "$latest" ] && [ "$latest" != "$RELEASE" ] &&
+            [ "$(printf '%s\n' "$latest" "$RELEASE" | sort -V | tail -n 1)" = "$latest" ]; then
+            echo "::warning::$latest is newer, so it stays the latest release."
+            kind=(--prerelease=false --latest=false)
+          else
+            kind=(--prerelease=false --latest)
+          fi
+          if gh release view "$RELEASE" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE" dist/* --repo "$REPO" --clobber
+            gh release edit "$RELEASE" --repo "$REPO" "${kind[@]}"
+          else
+            gh release create "$RELEASE" dist/* \
+              --repo "$REPO" \
+              --target "$TARGET" \
+              --title "Orygami $RELEASE" \
+              --notes "$NOTES" \
+              "${kind[@]}"
+          fi
+
+      # The release `nightly` holds the newest nightly's files beside
+      # the last one's, until the last step removes those.
+      - name: Upload the nightly's files
+        if: needs.plan.outputs.channel == 'nightly'
+        run: |
+          .github/scripts/channel.sh nightly "$TARGET" "Orygami Nightly" "$REPO"
+          gh release upload nightly dist/* --repo "$REPO" --clobber
+
+      # After the files, so an installed Orygami finds the update only
+      # once every file the manifest names is there. A beta's manifest
+      # is also uploaded to the release `beta`, where beta copies read
+      # it.
+      - name: Publish the update manifest
+        if: needs.plan.outputs.channel != ''
+        env:
+          ORYGAMI_UPDATE_SIGNING_KEY: ${{ secrets.ORYGAMI_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$ORYGAMI_UPDATE_SIGNING_KEY" ]; then
+            echo "::notice::No ORYGAMI_UPDATE_SIGNING_KEY: the release offers no update."
+            exit 0
+          fi
+          # A release's notes are its own, which may have been written
+          # by hand; a nightly's are the plan's.
+          if [ "$CHANNEL" = nightly ]; then
+            notes=$NOTES
+          else
+            notes=$(gh release view "$RELEASE" --repo "$REPO" --json body --jq .body)
+          fi
+          .github/scripts/manifest.sh "$VERSION" "$REPO" "$RELEASE" "$notes"
+          gh release upload "$RELEASE" dist/latest.json dist/latest.json.sig \
+            --repo "$REPO" --clobber
+          if [ "$CHANNEL" = beta ]; then
+            .github/scripts/channel.sh beta "$TARGET" "Orygami Beta" "$REPO"
+            gh release upload beta dist/latest.json dist/latest.json.sig \
+              --repo "$REPO" --clobber
+          fi
+
+      # The notes name the source commit, which the next plan compares
+      # with main's. They are written once the manifest is up, so a
+      # nightly that failed before it is built again.
+      - name: Record the nightly's commit
+        if: needs.plan.outputs.channel == 'nightly'
+        run: gh release edit nightly --repo "$REPO" --notes "$NOTES"
+
+      # After the manifest, so a copy that read the last one can still
+      # download the files it named. Any latest.json this run did not
+      # write is removed with them.
+      - name: Remove the last nightly's files
+        if: needs.plan.outputs.channel == 'nightly'
+        run: |
+          gh release view nightly --repo "$REPO" --json assets --jq '.assets[].name' |
+            while IFS= read -r name; do
+              if [ ! -e "dist/$name" ]; then
+                gh release delete-asset nightly "$name" --repo "$REPO" --yes
+              fi
+            done
