@@ -27,7 +27,8 @@ channel and of every steadier one:
 - A nightly's version is the source's `Cargo.toml` version with
   `-nightly.`, the day in UTC and the run's number, as
   `0.1.0-nightly.20261214.42`. Its files replace the last nightly's on
-  the rolling release `nightly`, whose notes name the source commit.
+  the rolling release `nightly`, whose notes are the source commit's
+  hash.
   No nightly is published when `main` has not changed since the last
   one, or when `Cargo.toml`'s version is already released as a stable
   tag here: raise it in the source after each stable release.

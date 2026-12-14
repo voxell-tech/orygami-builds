@@ -12,7 +12,8 @@
 #   for a test build.
 # - release: the release of this repository the files are published
 #   to; empty for a test build.
-# - notes: the published release's notes, which name the source commit.
+# - notes: the published release's notes: the source commit's hash
+#   alone.
 #
 # Environment:
 # - NIGHTLY: true for a nightly.
@@ -44,14 +45,14 @@ cargo_version() {
     sed -n '/^version = "/{s/^version = "\([^"]*\)".*/\1/p;q;}'
 }
 
-# The source commit the last nightly was built from, which its notes
-# name; empty before the first nightly.
+# The source commit the last nightly was built from, the hash its notes
+# hold; empty before the first nightly.
 last_nightly() {
   local body err
   err=$(mktemp)
   if body=$(gh release view nightly --repo "$GITHUB_REPOSITORY" \
     --json body --jq .body 2>"$err"); then
-    grep -o "$SOURCE@[0-9a-f]\{40\}" <<<"$body" | head -n 1 | cut -d@ -f2 || true
+    grep -o '[0-9a-f]\{40\}' <<<"$body" | head -n 1 || true
   elif ! grep -q 'release not found' "$err"; then
     cat "$err" >&2
     exit 1
@@ -141,5 +142,5 @@ output \
   "version=$version" \
   "channel=$channel" \
   "release=$release" \
-  "notes=Orygami v$version, built from $SOURCE@$ref."
+  "notes=$ref"
 echo "Builds $version${release:+ for the release $release}${channel:+ on the $channel channel}."
